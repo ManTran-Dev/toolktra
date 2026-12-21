@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Auto 3s CamVoice</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+    body { background: #000; color: #fff; height: 100dvh; overflow: hidden; display: flex; flex-direction: column; }
+
+    #setup {
+      padding: 24px; display: flex; flex-direction: column; gap: 14px;
+      justify-content: center; height: 100%; max-width: 420px; margin: 0 auto; width: 100%;
+    }
+    #setup h2 { font-size: 20px; text-align: center; }
+    label { font-size: 13px; color: #aaa; display: block; margin-bottom: 6px; }
+    input, select, textarea {
+      width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #333;
+      background: #1a1a1a; color: #fff; font-size: 15px;
+    }
+    button.primary {
+      padding: 14px; border-radius: 10px; border: none; background: #2563eb;
+      color: #fff; font-size: 16px; font-weight: 600; cursor: pointer;
+    }
+
+    #cameraView { display: none; position: relative; width: 100%; height: 100%; }
+    video { width: 100%; height: 100%; object-fit: cover; }
+
+    /* Thanh tiến trình 3 giây */
+    #progressWrap {
+      position: absolute; top: 0; left: 0; right: 0; height: 6px;
+      background: rgba(255,255,255,0.2); z-index: 30;
+    }
+    #progressBar {
+      height: 100%; width: 0%; background: #22c55e;
+      transition: width 0.2s linear;
+    }
+
+    #tapZone {
+      position: absolute; inset: 0; z-index: 10;
+      display: flex; flex-direction: column; justify-content: space-between;
+      padding: 20px 16px 16px;
+      background: linear-gradient(to bottom, rgba(0,0,0,0.5), transparent 25%, transparent 70%, rgba(0,0,0,0.8));
+    }
+    .top-bar { display: flex; justify-content: space-between; align-items: center; }
+    #status {
+      background: rgba(0,0,0,0.75); padding: 6px 12px; border-radius: 20px;
+      font-size: 13px; font-weight: 500;
+    }
+    #btnConfig {
+      z-index: 20; background: rgba(255,255,255,0.2); border: none; color: #fff;
+      padding: 6px 12px; border-radius: 8px; font-size: 13px;
+    }
+    #resultBox {
+      background: rgba(0,0,0,0.8); padding: 14px; border-radius: 12px;
+      font-size: 16px; line-height: 1.4; min-height: 54px; text-align: center;
+      border: 1px solid rgba(255,255,255,0.15);
+    }
+    .flash { animation: flashAnim 0.25s ease; }
+    @keyframes flashAnim { 0% { opacity: 0.3; } 100% { opacity: 1; } }
+  </style>
+</head>
+<body>
+
+  <!-- 1. Màn hình cài đặt -->
+  <div id="setup">
+    <h2>Auto Focus 3s + Voice</h2>
+    <div>
+      <label>Gemini API Key</label>
+      <input type="password" id="apiKey" placeholder="AIzaSy..." />
+    </div>
+    <div>
+      <label>Model</label>
+      <select id="model">
+        <option value="gemini-2.5-flash" selected>gemini-2.5-flash (Nhanh, chuẩn)</option>
+        <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+      </select>
+    </div>
+    <div>
+      <label>Độ nhạy phát hiện chuyển động (Mặc định: 10)</label>
+      <input type="number" id="sensitivity" value="10" min="3" max="30" />
+    </div>
+    <div>
+      <label>Câu lệnh hệ thống (Prompt)</label>
+      <textarea id="prompt" rows="3">Nhìn vào màn hình và giải câu hỏi hiện tại. Chỉ trả về duy nhất đáp án cuối cùng cực kỳ ngắn gọn (ví dụ: Đáp án A, hoặc con số kết quả), tối đa 15 từ, không giải thích.</textarea>
+    </div>
+    <button class="primary" id="btnStart">Bắt đầu chế độ tự động</button>
+  </div>
+
+  <!-- 2. Màn hình camera -->
+  <div id="cameraView">
+    <div id="progressWrap"><div id="progressBar"></div></div>
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="canvas" style="display:none;"></canvas>
+    <canvas id="diffCanvas" width="64" height="64" style="display:none;"></canvas>
+
+    <div id="tapZone">
+      <div class="top-bar">
+        <span id="status">Đang canh khung hình...</span>
+        <button id="btnConfig">Cài đặt</button>
+      </div>
+      <div id="resultBox">Giữ yên 3 giây vào câu hỏi để tự động giải</div>
+    </div>
+  </div>
+
+  <script>
+    const el = {
+      setup: document.getElementById('setup'),
+      cameraView: document.getElementById('cameraView'),
+      apiKey: document.getElementById('apiKey'),
+      model: document.getElementById('model'),
+      sensitivity: document.getElementById('sensitivity'),
+      prompt: document.getElementById('prompt'),
+      btnStart: document.getElementById('btnStart'),
+      btnConfig: document.getElementById('btnConfig'),
+      video: document.getElementById('video'),
+      canvas: document.getElementById('canvas'),
+      diffCanvas: document.getElementById('diffCanvas'),
+      progressBar: document.getElementById('progressBar'),
+      tapZone: document.getElementById('tapZone'),
+      status: document.getElementById('status'),
+      resultBox: document.getElementById('resultBox')
+    };
+
+    const diffCtx = el.diffCanvas.getContext('2d', { willReadFrequently: true });
+    const HOLD_DURATION = 3000; // 3 giây
+    const CHECK_INTERVAL = 200; // Kiểm tra mỗi 200ms
+
+    let isProcessing = false;
+    let waitingForNewQuestion = false;
+    let stableMs = 0;
+    let prevFrameData = null;
+    let lastAnsweredFrame = null;
+    let loopTimer = null;
+    let wakeLock = null;
+
+    el.apiKey.value = localStorage.getItem('gemini_api_key') || '';
+
+    function speak(text) {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = 'vi-VN';
+      utter.rate = 1.1;
+      window.speechSynthesis.speak(utter);
+    }
+
+    async function requestWakeLock() {
+      try {
+        if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen');
+      } catch (e) {}
+    }
+
+    async function startCamera() {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        audio: false
+      });
+      el.video.srcObject = stream;
+    }
+
+    // Lấy dữ liệu ảnh xám 64x64 để so sánh tốc độ cao
+    function getSmallFrame() {
+      if (el.video.readyState < 2) return null;
+      diffCtx.drawImage(el.video, 0, 0, 64, 64);
+      const pixels = diffCtx.getImageData(0, 0, 64, 64).data;
+      const gray = new Uint8Array(64 * 64);
+      for (let i = 0, j = 0; i < pixels.length; i += 4, j++) {
+        gray[j] = (pixels[i] * 0.3 + pixels[i + 1] * 0.59 + pixels[i + 2] * 0.11);
+      }
+      return gray;
+    }
+
+    // Tính độ chênh lệch trung bình giữa 2 khung hình
+    function calcDiff(frameA, frameB) {
+      if (!frameA || !frameB) return 100;
+      let total = 0;
+      for (let i = 0; i < frameA.length; i++) {
+        total += Math.abs(frameA[i] - frameB[i]);
+      }
+      return total / frameA.length;
+    }
+
+    // Vòng lặp theo dõi tự động
+    function startAutoDetector() {
+      if (loopTimer) clearInterval(loopTimer);
+      loopTimer = setInterval(() => {
+        if (isProcessing || el.cameraView.style.display !== 'block') return;
+
+        const currentFrame = getSmallFrame();
+        if (!currentFrame) return;
+
+        const moveThreshold = Number(el.sensitivity.value) || 10;
+
+        // 1. Nếu vừa trả lời xong -> Chờ màn hình thay đổi sang câu mới
+        if (waitingForNewQuestion) {
+          const diffFromAnswered = calcDiff(currentFrame, lastAnsweredFrame);
+          if (diffFromAnswered > moveThreshold * 1.4) {
+            waitingForNewQuestion = false;
+            stableMs = 0;
+            el.status.textContent = 'Phát hiện câu mới! Giữ yên 3s...';
+          }
+          prevFrameData = currentFrame;
+          return;
+        }
+
+        // 2. Kiểm tra độ đứng yên giữa khung hình hiện tại và khung hình trước đó
+        const diff = calcDiff(currentFrame, prevFrameData);
+        prevFrameData = currentFrame;
+
+        if (diff < moveThreshold) {
+          stableMs += CHECK_INTERVAL;
+          const pct = Math.min(100, Math.round((stableMs / HOLD_DURATION) * 100));
+          el.progressBar.style.width = pct + '%';
+          el.status.textContent = `Đang giữ yên... ${(stableMs / 1000).toFixed(1)}s / 3.0s`;
+
+          if (stableMs >= HOLD_DURATION) {
+            stableMs = 0;
+            el.progressBar.style.width = '100%';
+            processFrame(currentFrame);
+          }
+        } else {
+          // Đang rung tay hoặc đang cuộn trang -> Reset bộ đếm
+          stableMs = 0;
+          el.progressBar.style.width = '0%';
+          el.status.textContent = 'Đang di chuyển — Giữ yên vào câu hỏi';
+        }
+      }, CHECK_INTERVAL);
+    }
+
+    function captureCompressedBase64() {
+      const vw = el.video.videoWidth;
+      const vh = el.video.videoHeight;
+      const maxW = 1024;
+      const scale = vw > maxW ? maxW / vw : 1;
+
+      el.canvas.width = Math.round(vw * scale);
+      el.canvas.height = Math.round(vh * scale);
+      el.canvas.getContext('2d').drawImage(el.video, 0, 0, el.canvas.width, el.canvas.height);
+      return el.canvas.toDataURL('image/jpeg', 0.7).split(',')[1];
+    }
+
+    async function processFrame(referenceFrame) {
+      if (isProcessing) return;
+      isProcessing = true;
+
+      el.cameraView.classList.add('flash');
+      setTimeout(() => el.cameraView.classList.remove('flash'), 250);
+      el.status.textContent = 'Đang gửi Gemini...';
+
+      try {
+        const base64Image = captureCompressedBase64();
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${el.model.value}:generateContent?key=${el.apiKey.value.trim()}`;
+
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{
+              parts: [
+                { text: el.prompt.value.trim() },
+                { inline_data: { mime_type: 'image/jpeg', data: base64Image } }
+              ]
+            }]
+          })
+        });
+
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error?.message || 'Lỗi API');
+
+        const answer = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || 'Không đọc được đáp án';
+        el.resultBox.textContent = answer;
+        speak(answer);
+
+        // Lưu mốc câu vừa giải để không giải lặp lại
+        lastAnsweredFrame = referenceFrame || getSmallFrame();
+        waitingForNewQuestion = true;
+        el.progressBar.style.width = '0%';
+        el.status.textContent = 'Đã xong — Chuyển câu mới để tự chụp tiếp';
+
+      } catch (err) {
+        el.resultBox.textContent = 'Lỗi: ' + err.message;
+        el.status.textContent = 'Lỗi — Sẽ thử lại khi khung hình thay đổi';
+        speak('Lỗi kết nối');
+      } finally {
+        isProcessing = false;
+      }
+    }
+
+    el.btnStart.addEventListener('click', async () => {
+      if (!el.apiKey.value.trim()) return alert('Vui lòng nhập Gemini API Key');
+      localStorage.setItem('gemini_api_key', el.apiKey.value.trim());
+
+      try {
+        speak('Bắt đầu');
+        await startCamera();
+        await requestWakeLock();
+        el.setup.style.display = 'none';
+        el.cameraView.style.display = 'block';
+        startAutoDetector();
+      } catch (err) {
+        alert('Không thể bật camera (cần chạy trên HTTPS): ' + err.message);
+      }
+    });
+
+    el.btnConfig.addEventListener('click', (e) => {
+      e.stopPropagation();
+      el.cameraView.style.display = 'none';
+      el.setup.style.display = 'flex';
+    });
+
+    // Vẫn cho phép chạm màn hình để ép chụp ngay nếu cần
+    el.tapZone.addEventListener('click', () => {
+      waitingForNewQuestion = false;
+      stableMs = 0;
+      processFrame(getSmallFrame());
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && el.cameraView.style.display === 'block') {
+        requestWakeLock();
+      }
+    });
+  </script>
+</body>
+</html>
